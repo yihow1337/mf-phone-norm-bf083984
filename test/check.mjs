@@ -3,6 +3,7 @@
 //   node test/check.mjs kit <kit dir>            the entry against the kit's expected outputs
 //   node test/check.mjs fuzz [rounds] [lines]    the entry against the oracle on generated inputs
 //   node test/check.mjs edge                     the entry on odd file shapes (no last LF, empty file, ...)
+//   node test/check.mjs exhaustive               the entry on every short prefix and tail around fixed numbers
 // The entry is always run as the grader runs it: `node main.ts`, one input
 // file in MAKEFUN_INPUT_DIR, the answer read back from MAKEFUN_OUTPUT_DIR.
 import { spawnSync } from 'node:child_process';
@@ -105,8 +106,37 @@ if (mode === 'ref' || mode === 'kit') {
     const ok = actual === expected;
     report(`edge ${id}`, ok, ok ? '' : firstDifference(text, expected, actual));
   }
+} else if (mode === 'exhaustive') {
+  // Every string of up to `depth` symbols of an alphabet, in front of or
+  // behind fixed numbers: the prefix rules and the extension's grammar,
+  // walked completely at small depth.
+  const all = (alphabet, depth) => {
+    let level = [''];
+    const out = [''];
+    for (let k = 0; k < depth; k++) {
+      const next = [];
+      for (const s of level) for (const ch of alphabet) next.push(s + ch);
+      out.push(...next);
+      level = next;
+    }
+    return out;
+  };
+  const sets = {
+    prefixes: all('01+ (4', 5).flatMap((p) => ['442079460958', '4155552671', '2079460958', '390669821234', '49301234567'].map((b) => p + b)),
+    tails: all('xet. 1#n\r', 5).flatMap((t) => ['+442079460958', '4155552671'].map((b) => b + t)),
+    'tails-upper': all('XET.\t9#-', 5).map((t) => '011 61 2 9374 4000' + t),
+    words: all('extnsio', 4).flatMap((w) => [`+1 415 555 2671 ext${w} 7`, `+1 415 555 2671 ${w}7`]),
+  };
+  for (const [id, lines] of Object.entries(sets)) {
+    const text = lines.join('\n') + '\n';
+    const expected = normalizeText(text);
+    const actual = runEntry(id, Buffer.from(text, 'latin1')).toString('latin1');
+    const ok = actual === expected;
+    const valid = expected.split('\n').filter((l) => l.startsWith('+')).length;
+    report(`exhaustive ${id}`, ok, ok ? `${lines.length} lines, ${valid} valid, byte-identical to the oracle` : firstDifference(text, expected, actual));
+  }
 } else {
-  console.error('usage: node test/check.mjs ref <kit>|kit <kit>|fuzz [rounds] [lines]|edge');
+  console.error('usage: node test/check.mjs ref <kit>|kit <kit>|fuzz [rounds] [lines]|edge|exhaustive');
   failures++;
 }
 

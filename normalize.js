@@ -6,10 +6,11 @@
 'use strict';
 const fs = require('node:fs');
 
-// The kind of each byte: a column of the transition table.
-const OTHER = 0, D0 = 1, D1 = 2, DN = 3, BLANK = 4, DOT = 5, NOISE = 6, PLUS = 7, LF = 8, CR = 9;
-const X = 10, E = 11, T = 12, N = 13, S = 14, I = 15, O = 16, HASH = 17;
-const W = 18; // kinds: the width of a row
+// The kind of each byte: a column of the transition table. The kinds are
+// even numbers, because each has two entries in a row (see NEXT below).
+const OTHER = 0, D0 = 2, D1 = 4, DN = 6, BLANK = 8, DOT = 10, NOISE = 12, PLUS = 14, LF = 16, CR = 18;
+const X = 20, E = 22, T = 24, N = 26, S = 28, I = 30, O = 32, HASH = 34;
+const W = 36; // the width of a row: two entries for each of the 18 kinds
 const KIND = new Uint8Array(256); // every byte not named here is OTHER
 KIND[48] = D0;
 KIND[49] = D1;
@@ -42,49 +43,70 @@ KIND[35] = HASH;
 // A line ends in one of three states that have no row:
 const START = 0, INTL = W, ZERO = 2 * W, ZERO_ONE = 3 * W, BAD = 4 * W, BARE_BLOCK = 5 * W, INTL_BLOCK = 23 * W;
 const END = 41 * W; // the line is INVALID
-const END_BARE = END + 1; // digits with no prefix
-const END_INTL = END + 2; // a calling code and a national part
-// An entry is the next state twice, plus 1 when the byte read is a digit of
-// the number and stays in the output.
-const NEXT = new Uint16Array(END).fill(BAD << 1);
-for (let row = 0; row < END; row += W) NEXT[row + LF] = END << 1;
+const END_BARE = END + 2; // digits with no prefix
+const END_INTL = END + 4; // a calling code and a national part
+// An entry is the next state, plus 1 when the byte read is a digit of the
+// number and stays in the output. States are even, and the walk adds the
+// kind of the next byte to the entry as it is, with no shift or mask: so a
+// kind has two entries in a row, the same, one for either value of that 1.
+const NEXT = new Uint16Array(END).fill(BAD);
+function put(row, kind, entry) {
+  NEXT[row + kind] = NEXT[row + kind + 1] = entry;
+}
+function digits(row, entry) {
+  put(row, D0, entry);
+  put(row, D1, entry);
+  put(row, DN, entry);
+}
+function noise(row) {
+  put(row, BLANK, row);
+  put(row, DOT, row);
+  put(row, NOISE, row);
+}
+for (let row = 0; row < END; row += W) put(row, LF, END);
 
 function block(num, end) {
   const cr = num + W, marker = num + 2 * W, word = num + 3 * W, digit = num + 11 * W, blanks = num + 17 * W;
   // The number part: digits are kept, noise is dropped, a second + is BAD.
-  NEXT[num + D0] = NEXT[num + D1] = NEXT[num + DN] = num << 1 | 1;
-  NEXT[num + BLANK] = NEXT[num + DOT] = NEXT[num + NOISE] = num << 1;
-  NEXT[num + LF] = end << 1;
-  NEXT[num + CR] = cr << 1;
-  NEXT[cr + LF] = end << 1;
+  digits(num, num | 1);
+  noise(num);
+  put(num, LF, end);
+  put(num, CR, cr);
+  put(cr, LF, end);
   // The markers: x, #, ext, ext. and extension.
-  NEXT[num + X] = NEXT[num + HASH] = marker << 1;
-  NEXT[num + E] = word << 1;
+  put(num, X, marker);
+  put(num, HASH, marker);
+  put(num, E, word);
   const letters = [X, T, E, N, S, I, O, N]; // what follows e, ex, ext, exte, ...
-  for (let j = 0; j < 8; j++) NEXT[word + j * W + letters[j]] = (j === 7 ? marker : word + (j + 1) * W) << 1;
+  for (let j = 0; j < 8; j++) put(word + j * W, letters[j], j === 7 ? marker : word + (j + 1) * W);
   const ext = word + 2 * W;
-  NEXT[ext + DOT] = NEXT[ext + BLANK] = marker << 1;
-  NEXT[marker + BLANK] = marker << 1;
+  put(ext, DOT, marker);
+  put(ext, BLANK, marker);
+  put(marker, BLANK, marker);
   // 1 to 6 digits, then blanks, then the end of the line.
-  NEXT[marker + D0] = NEXT[marker + D1] = NEXT[marker + DN] = digit << 1;
-  NEXT[ext + D0] = NEXT[ext + D1] = NEXT[ext + DN] = digit << 1;
+  digits(marker, digit);
+  digits(ext, digit);
   for (let row = digit; row <= blanks; row += W) {
-    if (row < digit + 5 * W) NEXT[row + D0] = NEXT[row + D1] = NEXT[row + DN] = row + W << 1;
-    NEXT[row + BLANK] = blanks << 1;
-    NEXT[row + LF] = end << 1;
-    NEXT[row + CR] = cr << 1;
+    if (row < digit + 5 * W) digits(row, row + W);
+    put(row, BLANK, blanks);
+    put(row, LF, end);
+    put(row, CR, cr);
   }
 }
 block(BARE_BLOCK, END_BARE);
 block(INTL_BLOCK, END_INTL);
-for (const row of [START, INTL, ZERO, ZERO_ONE]) NEXT[row + BLANK] = NEXT[row + DOT] = NEXT[row + NOISE] = row << 1;
-NEXT[START + PLUS] = INTL << 1;
-NEXT[START + D0] = ZERO << 1;
-NEXT[START + D1] = NEXT[START + DN] = BARE_BLOCK << 1 | 1;
-NEXT[ZERO + D0] = INTL << 1; // 00
-NEXT[ZERO + D1] = ZERO_ONE << 1;
-NEXT[ZERO_ONE + D1] = INTL << 1; // 011
-NEXT[INTL + D0] = NEXT[INTL + D1] = NEXT[INTL + DN] = INTL_BLOCK << 1 | 1;
+noise(START);
+noise(INTL);
+noise(ZERO);
+noise(ZERO_ONE);
+put(START, PLUS, INTL);
+put(START, D0, ZERO);
+put(START, D1, BARE_BLOCK | 1);
+put(START, DN, BARE_BLOCK | 1);
+put(ZERO, D0, INTL); // 00
+put(ZERO, D1, ZERO_ONE);
+put(ZERO_ONE, D1, INTL); // 011
+digits(INTL, INTL_BLOCK | 1);
 
 // The table of calling codes, looked up by the first three digits after the
 // prefix. An entry holds: bits 0-15 the allowed national number lengths (bit
@@ -162,10 +184,9 @@ function normalize(src, end, out) {
     let s = START;
     do {
       const c = src[i++];
-      const next = NEXT[s + KIND[c]];
+      s = NEXT[s + KIND[c]];
       out[d] = c;
-      d += next & 1;
-      s = next >> 1;
+      d += s & 1;
     } while (s < END);
 
     if (s !== END) {
